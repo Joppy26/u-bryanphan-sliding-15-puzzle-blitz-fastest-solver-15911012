@@ -48,11 +48,12 @@ def load_tables():
     out[0::2] = packed.translate(hi)
     out[1::2] = packed.translate(lo)
     n = 1 << 24
+    view = memoryview(out)
     return {
-        "A": bytes(out[0:n]),
-        "C": bytes(out[n:2 * n]),
-        "D": bytes(out[2 * n:3 * n]),
-        "F": bytes(out[3 * n:4 * n]),
+        "A": view[0:n],
+        "C": view[n:2 * n],
+        "D": view[2 * n:3 * n],
+        "F": view[3 * n:4 * n],
     }
 
 
