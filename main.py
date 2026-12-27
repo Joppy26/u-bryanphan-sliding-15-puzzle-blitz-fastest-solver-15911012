@@ -1,17 +1,26 @@
 """Sliding 15-Puzzle Blitz: exact fastest solver.
 
-Method: bucketed A* (exact search; a board is answered only when the goal
-state is popped from the lowest-f bucket, so the answer is proven optimal).
-The heuristic is Manhattan distance plus the maximum, over four disjoint
-5-5-5 tile partitions, of additive pattern-database deltas.  Each group
-table stores, for the blank position and the five group tile positions, the
-exact abstract cost of bringing those tiles home (blank moves through other
-tiles are free, group tile moves cost 1) minus the group's Manhattan
-distance.  Four tables are stored in table.txt (nibble-packed, LZMA,
-base64); the eleven group instances used by the four partitions reuse those
-tables under board symmetries (mirror / transpose / rotation), with the
-coordinate transform applied to blank and tile positions.
-Deterministic, Python 3.13 standard library only.
+Exact bucketed A*: a board is answered only when the goal state is popped
+from the lowest-f bucket, so every answer is proven optimal.  No beam, no
+bound inflation, no guessing.
+
+Heuristic: Manhattan distance plus the maximum, over four disjoint 5-5-5
+tile partitions, of additive pattern-database (PDB) deltas.  Each group
+table is indexed by the blank position and the five group tile positions
+(six nibbles, blank least significant) and stores the exact abstract cost
+of bringing those tiles home -- blank moves through other tiles are free,
+group tile moves cost 1 -- minus the group's Manhattan distance.  Because
+the three groups of a partition are disjoint, Manhattan plus their three
+deltas is an admissible lower bound, and so is the maximum over the four
+partitions.
+
+Only four physical tables (A, C, D, F) are stored in table.txt; the eleven
+group instances reuse them under board symmetries (mirror, transpose,
+rotations).  The coordinate transform listed per group is applied to the
+blank and tile positions before indexing.  Tables are nibble-packed,
+LZMA-compressed and base64-encoded in table.txt beside this file.
+
+Deterministic, Python 3.13 standard library only, no network.
 """
 import base64
 import lzma
@@ -19,14 +28,20 @@ import os
 import sys
 from operator import itemgetter
 
-GOAL = sum(t << (4 * (t - 1)) for t in range(1, 16))
+# Board packed into one int: cell i occupies bits 4i..4i+3, 0 is the blank.
+# Goal: tiles 1..15 in cells 0..14, blank in cell 15.
+GOAL = sum(tile << (4 * (tile - 1)) for tile in range(1, 16))
 
-# (table key, coordinate transform, tiles in table order)
+IDENTITY = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+
+# Eleven group instances: (table key, coordinate transform, tiles in
+# table order).  The four partitions are the group triples (0, 1, 2),
+# (3, 4, 5), (6, 7, 8) and (9, 4, 10); group 4 serves two partitions.
 GROUPS = [
-    ("A", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), (1, 2, 5, 6, 9)),
+    ("A", IDENTITY, (1, 2, 5, 6, 9)),
     ("A", (3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12), (4, 3, 8, 7, 12)),
-    ("C", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), (10, 11, 13, 14, 15)),
-    ("D", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), (1, 2, 3, 14, 15)),
+    ("C", IDENTITY, (10, 11, 13, 14, 15)),
+    ("D", IDENTITY, (1, 2, 3, 14, 15)),
     ("C", (0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15), (7, 11, 4, 8, 12)),
     ("C", (15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0), (10, 6, 13, 9, 5)),
     ("C", (12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3), (6, 7, 1, 2, 3)),
@@ -35,10 +50,18 @@ GROUPS = [
     ("A", (0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15), (1, 5, 2, 6, 3)),
     ("A", (3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12), (13, 9, 14, 10, 15)),
 ]
-# partitions are group triples (0,1,2), (3,4,5), (6,7,8), (9,4,10)
 
 
 def load_tables():
+    """Decode table.txt into the four 16^6-entry delta tables.
+
+    Layout: base64 text of LZMA-compressed nibble-packed deltas, tables
+    A, C, D, F back to back.  Each delta fits a nibble, so expanding the
+    packed bytes through two translate tables (high and low nibble) and
+    interleaving them with slice assignment rebuilds one byte per entry.
+    The tables are returned as memoryview slices: no per-table copies,
+    and tab[index] still returns an int.
+    """
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "table.txt"), "rb") as fh:
         packed = lzma.decompress(base64.b64decode(fh.read()))
@@ -47,7 +70,7 @@ def load_tables():
     out = bytearray(len(packed) * 2)
     out[0::2] = packed.translate(hi)
     out[1::2] = packed.translate(lo)
-    n = 1 << 24
+    n = 1 << 24  # 16^6 entries per table
     view = memoryview(out)
     return {
         "A": view[0:n],
@@ -57,8 +80,24 @@ def load_tables():
     }
 
 
+def manhattan(cell, tile):
+    """Manhattan distance of tile (home cell tile-1) sitting in cell."""
+    home = tile - 1
+    return abs(cell // 4 - home // 4) + abs(cell % 4 - home % 4)
+
+
 def build_transitions():
-    neigh = []
+    """Precompute every blank move with its incremental heuristic deltas.
+
+    TRANS[blank] is a tuple of moves; each move is
+    (neighbour, clear_mask, blank_shift, neighbour_shift, by_tile) where
+    by_tile[t] = (manhattan_delta, index_delta_group0, ..., group10) for
+    sliding tile t from neighbour into blank.  A group index digit order
+    is blank, tile0, ..., tile4 at shifts 0, 4, ..., 20, so a move only
+    changes the blank digit and, when the moved tile belongs to the
+    group, that tile's digit.  Child indices are then one addition each.
+    """
+    neighbours = []
     for p in range(16):
         r, c = p // 4, p % 4
         ns = []
@@ -70,116 +109,147 @@ def build_transitions():
             ns.append(p - 1)
         if c < 3:
             ns.append(p + 1)
-        neigh.append(tuple(ns))
+        neighbours.append(tuple(ns))
+
     trans = []
     for blank in range(16):
-        lst = []
-        for nb in neigh[blank]:
+        moves = []
+        for nb in neighbours[blank]:
             by_tile = [None] * 16
             for t in range(1, 16):
-                md = (abs(blank // 4 - (t - 1) // 4) + abs(blank % 4 - (t - 1) % 4)) - (
-                    abs(nb // 4 - (t - 1) // 4) + abs(nb % 4 - (t - 1) % 4)
-                )
+                md = manhattan(blank, t) - manhattan(nb, t)
                 deltas = []
                 for _key, coord, tiles in GROUPS:
-                    # table index digits, least significant first:
-                    # blank, tile0, tile1, tile2, tile3, tile4
-                    d = coord[nb] - coord[blank]
+                    d = coord[nb] - coord[blank]  # blank digit
                     if t in tiles:
                         j = tiles.index(t)
                         d += (coord[blank] - coord[nb]) << (4 * (j + 1))
                     deltas.append(d)
                 by_tile[t] = (md, *deltas)
-            lst.append((nb, ~(15 << (4 * nb)), 4 * blank, 4 * nb, tuple(by_tile)))
-        trans.append(tuple(lst))
+            moves.append((nb, ~(15 << (4 * nb)), 4 * blank, 4 * nb, tuple(by_tile)))
+        trans.append(tuple(moves))
     return trans
 
 
-def solve_board(board,tables,TRANS):
-    pos=[0]*16
-    for i,t in enumerate(board): pos[t]=i
-    blank=pos[0]
-    manh=0
-    for t in range(1,16):
-        p=pos[t]; manh+=abs(p//4-(t-1)//4)+abs(p%4-(t-1)%4)
-    coord0=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
-    i0=coord0[blank]|(coord0[pos[1]]<<4)|(coord0[pos[2]]<<8)|(coord0[pos[5]]<<12)|(coord0[pos[6]]<<16)|(coord0[pos[9]]<<20)
-    coord1=(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)
-    i1=coord1[blank]|(coord1[pos[4]]<<4)|(coord1[pos[3]]<<8)|(coord1[pos[8]]<<12)|(coord1[pos[7]]<<16)|(coord1[pos[12]]<<20)
-    coord2=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
-    i2=coord2[blank]|(coord2[pos[10]]<<4)|(coord2[pos[11]]<<8)|(coord2[pos[13]]<<12)|(coord2[pos[14]]<<16)|(coord2[pos[15]]<<20)
-    coord3=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
-    i3=coord3[blank]|(coord3[pos[1]]<<4)|(coord3[pos[2]]<<8)|(coord3[pos[3]]<<12)|(coord3[pos[14]]<<16)|(coord3[pos[15]]<<20)
-    coord4=(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)
-    i4=coord4[blank]|(coord4[pos[7]]<<4)|(coord4[pos[11]]<<8)|(coord4[pos[4]]<<12)|(coord4[pos[8]]<<16)|(coord4[pos[12]]<<20)
-    coord5=(15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0)
-    i5=coord5[blank]|(coord5[pos[10]]<<4)|(coord5[pos[6]]<<8)|(coord5[pos[13]]<<12)|(coord5[pos[9]]<<16)|(coord5[pos[5]]<<20)
-    coord6=(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3)
-    i6=coord6[blank]|(coord6[pos[6]]<<4)|(coord6[pos[7]]<<8)|(coord6[pos[1]]<<12)|(coord6[pos[2]]<<16)|(coord6[pos[3]]<<20)
-    coord7=(12, 8, 4, 0, 13, 9, 5, 1, 14, 10, 6, 2, 15, 11, 7, 3)
-    i7=coord7[blank]|(coord7[pos[4]]<<4)|(coord7[pos[8]]<<8)|(coord7[pos[12]]<<12)|(coord7[pos[11]]<<16)|(coord7[pos[15]]<<20)
-    coord8=(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3)
-    i8=coord8[blank]|(coord8[pos[13]]<<4)|(coord8[pos[14]]<<8)|(coord8[pos[9]]<<12)|(coord8[pos[10]]<<16)|(coord8[pos[5]]<<20)
-    coord9=(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)
-    i9=coord9[blank]|(coord9[pos[1]]<<4)|(coord9[pos[5]]<<8)|(coord9[pos[2]]<<12)|(coord9[pos[6]]<<16)|(coord9[pos[3]]<<20)
-    coord10=(3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12)
-    i10=coord10[blank]|(coord10[pos[13]]<<4)|(coord10[pos[9]]<<8)|(coord10[pos[14]]<<12)|(coord10[pos[10]]<<16)|(coord10[pos[15]]<<20)
-    state=0
-    for i,t in enumerate(board): state|=t<<(4*i)
-    if state==GOAL: return 0
-    tab0=tables['A']
-    tab1=tables['A']
-    tab2=tables['C']
-    tab3=tables['D']
-    tab4=tables['C']
-    tab5=tables['C']
-    tab6=tables['C']
-    tab7=tables['F']
-    tab8=tables['A']
-    tab9=tables['A']
-    tab10=tables['A']
-    h=manh+max(tab0[i0]+tab1[i1]+tab2[i2],tab3[i3]+tab4[i4]+tab5[i5],tab6[i6]+tab7[i7]+tab8[i8],tab9[i9]+tab4[i4]+tab10[i10])
-    buckets=[[] for _ in range(160)]
-    buckets[h].append((h,state,blank,manh,i0,i1,i2,i3,i4,i5,i6,i7,i8,i9,i10))
-    best={state:0}; f=h
+def group_index(coord, tiles, pos, blank):
+    """Initial table index for one group from tile positions pos."""
+    idx = coord[blank]
+    shift = 4
+    for t in tiles:
+        idx |= coord[pos[t]] << shift
+        shift += 4
+    return idx
+
+
+def solve_board(board, tables, trans):
+    """Exact minimum number of slides for one 16-cell board."""
+    pos = [0] * 16
+    for i, t in enumerate(board):
+        pos[t] = i
+    blank = pos[0]
+    manh = sum(manhattan(pos[t], t) for t in range(1, 16))
+
+    state = 0
+    for i, t in enumerate(board):
+        state |= t << (4 * i)
+    if state == GOAL:
+        return 0
+
+    # Unrolled group indices and tables: the child loop below is the hot
+    # path, so everything it needs lives in locals.
+    i0 = group_index(GROUPS[0][1], GROUPS[0][2], pos, blank)
+    i1 = group_index(GROUPS[1][1], GROUPS[1][2], pos, blank)
+    i2 = group_index(GROUPS[2][1], GROUPS[2][2], pos, blank)
+    i3 = group_index(GROUPS[3][1], GROUPS[3][2], pos, blank)
+    i4 = group_index(GROUPS[4][1], GROUPS[4][2], pos, blank)
+    i5 = group_index(GROUPS[5][1], GROUPS[5][2], pos, blank)
+    i6 = group_index(GROUPS[6][1], GROUPS[6][2], pos, blank)
+    i7 = group_index(GROUPS[7][1], GROUPS[7][2], pos, blank)
+    i8 = group_index(GROUPS[8][1], GROUPS[8][2], pos, blank)
+    i9 = group_index(GROUPS[9][1], GROUPS[9][2], pos, blank)
+    i10 = group_index(GROUPS[10][1], GROUPS[10][2], pos, blank)
+
+    tab0 = tables["A"]
+    tab1 = tables["A"]
+    tab2 = tables["C"]
+    tab3 = tables["D"]
+    tab4 = tables["C"]
+    tab5 = tables["C"]
+    tab6 = tables["C"]
+    tab7 = tables["F"]
+    tab8 = tables["A"]
+    tab9 = tables["A"]
+    tab10 = tables["A"]
+
+    def heuristic(m, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10):
+        return m + max(
+            tab0[a0] + tab1[a1] + tab2[a2],
+            tab3[a3] + tab4[a4] + tab5[a5],
+            tab6[a6] + tab7[a7] + tab8[a8],
+            tab9[a9] + tab4[a4] + tab10[a10],
+        )
+
+    h = heuristic(manh, i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10)
+
+    # Bucketed A*: buckets[f] holds nodes with that f.  Within a bucket,
+    # sort descending by h and pop from the end, so the smallest h (the
+    # deepest node) expands first.  f only moves forward; the first time
+    # the goal is popped its g is the proven optimum.
+    buckets = [[] for _ in range(160)]
+    buckets[h].append((h, state, blank, manh,
+                        i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10))
+    best = {state: 0}
+    best_get = best.get
+    f = h
     while True:
-        bucket=buckets[f]
+        bucket = buckets[f]
         if not bucket:
-            f+=1; continue
+            f += 1
+            continue
         bucket.sort(key=itemgetter(0), reverse=True)
         while bucket:
-            hh,state,blank,manh,i0,i1,i2,i3,i4,i5,i6,i7,i8,i9,i10=bucket.pop()
-            g=f-hh
-            if best.get(state,999)<g: continue
-            if state==GOAL: return g
-            ng=g+1
-            for nb,clear,shb,shn,by_tile in TRANS[blank]:
-                t=(state>>shn)&15
-                ns=state & clear | (t<<shb)
-                if best.get(ns,999)<=ng: continue
-                best[ns]=ng
-                md,d0,d1,d2,d3,d4,d5,d6,d7,d8,d9,d10=by_tile[t]
-                n0=i0+d0
-                n1=i1+d1
-                n2=i2+d2
-                n3=i3+d3
-                n4=i4+d4
-                n5=i5+d5
-                n6=i6+d6
-                n7=i7+d7
-                n8=i8+d8
-                n9=i9+d9
-                n10=i10+d10
-                nmanh=manh+md
-                nh=nmanh+max(tab0[n0]+tab1[n1]+tab2[n2],tab3[n3]+tab4[n4]+tab5[n5],tab6[n6]+tab7[n7]+tab8[n8],tab9[n9]+tab4[n4]+tab10[n10])
-                buckets[ng+nh].append((nh,ns,nb,nmanh,n0,n1,n2,n3,n4,n5,n6,n7,n8,n9,n10))
-        f+=1
+            hh, state, blank, manh, i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10 = bucket.pop()
+            g = f - hh
+            if best_get(state, 999) < g:
+                continue  # stale entry, a cheaper path is known
+            if state == GOAL:
+                return g
+            ng = g + 1
+            for nb, clear, shb, shn, by_tile in trans[blank]:
+                t = (state >> shn) & 15
+                ns = state & clear | (t << shb)
+                if best_get(ns, 999) <= ng:
+                    continue
+                best[ns] = ng
+                md, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10 = by_tile[t]
+                n0 = i0 + d0
+                n1 = i1 + d1
+                n2 = i2 + d2
+                n3 = i3 + d3
+                n4 = i4 + d4
+                n5 = i5 + d5
+                n6 = i6 + d6
+                n7 = i7 + d7
+                n8 = i8 + d8
+                n9 = i9 + d9
+                n10 = i10 + d10
+                # Heuristic inlined: this runs once per generated child,
+                # so it avoids a function call on the hot path.  Same
+                # value as heuristic() above.
+                nh = manh + md + max(
+                    tab0[n0] + tab1[n1] + tab2[n2],
+                    tab3[n3] + tab4[n4] + tab5[n5],
+                    tab6[n6] + tab7[n7] + tab8[n8],
+                    tab9[n9] + tab4[n4] + tab10[n10],
+                )
+                buckets[ng + nh].append((nh, ns, nb, manh + md,
+                                          n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10))
+        f += 1
 
 
 def main():
     input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = []
     try:
         names = [n for n in os.listdir(input_dir) if n.endswith(".in")]
     except OSError:
@@ -191,6 +261,7 @@ def main():
     else:
         name = None
         data = sys.stdin.buffer.read()
+
     nums = list(map(int, data.split()))
     tables = load_tables()
     trans = build_transitions()
@@ -198,10 +269,10 @@ def main():
     for i in range(0, len(nums) - 15, 16):
         answers.append(str(solve_board(nums[i:i + 16], tables, trans)))
     text = "\n".join(answers) + ("\n" if answers else "")
+
     if name is not None:
         os.makedirs(output_dir, exist_ok=True)
-        out_name = name[:-3] + ".out"
-        with open(os.path.join(output_dir, out_name), "w", encoding="utf-8") as fh:
+        with open(os.path.join(output_dir, name[:-3] + ".out"), "w", encoding="utf-8") as fh:
             fh.write(text)
     else:
         sys.stdout.write(text)
